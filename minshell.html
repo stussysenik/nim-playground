@@ -1,0 +1,224 @@
+<!doctype html>
+<html lang="EN-us">
+  <head>
+    <meta charset="utf-8">
+    <meta http-equiv="Content-Type" content="text/html; charset=utf-8">
+
+    <title>LazyVim Trainer v2</title>
+
+    <meta name="title" content="LazyVim Trainer v2">
+    <meta name="description" content="Adaptive LazyVim shortcut training game">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+
+    <!-- Open Graph metatags for sharing -->
+    <meta property="og:type" content="website" />
+    <meta property="og:title" content="LazyVim Trainer v2">
+    <meta property="og:description" content="Adaptive LazyVim shortcut training game">
+
+    <!-- Favicon -->
+    <link rel="shortcut icon" href="https://www.raylib.com/favicon.ico">
+
+    <style>
+        html, body {
+            margin: 0;
+            padding: 0;
+            overflow: hidden;
+            background: #000;
+            touch-action: none;
+            user-select: none;
+            -webkit-user-select: none;
+            width: 100%;
+            height: 100vh;    /* fallback for older browsers */
+            height: 100dvh;   /* dynamic viewport height for iOS Safari */
+        }
+        #canvas-container {
+            position: fixed;
+            inset: 0;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+            box-sizing: border-box;
+        }
+        canvas.emscripten {
+            border: 0px none;
+            background-color: black;
+            transform-origin: center center;
+        }
+        #text-capture {
+            position: fixed;
+            bottom: 0;
+            left: 0;
+            width: 100%;
+            height: 1px;
+            opacity: 0.01;
+            font-size: 16px;
+            border: none;
+            outline: none;
+            background: transparent;
+            color: transparent;
+            resize: none;
+            z-index: 10;
+            padding: 0;
+        }
+        #output { display: none; }
+    </style>
+    <script type='text/javascript' src="https://cdn.jsdelivr.net/gh/eligrey/FileSaver.js/dist/FileSaver.min.js"> </script>
+    <script type='text/javascript'>
+        function saveFileFromMEMFSToDisk(memoryFSname, localFSname)
+        {
+            var data = FS.readFile(memoryFSname);
+            var blob = new Blob([data.buffer], { type: "application/octet-binary" });
+            saveAs(blob, localFSname);
+        }
+    </script>
+    </head>
+    <body>
+        <div id="canvas-container">
+            <canvas class=emscripten id=canvas oncontextmenu=event.preventDefault() tabindex=-1></canvas>
+        </div>
+        <textarea id="text-capture" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"></textarea>
+        <p id="output" />
+        <script>
+            // ── Touch detection ──
+            window.isTouchDevice = ('ontouchstart' in window) || (navigator.maxTouchPoints > 0);
+
+            // ── Canvas scaling ──
+            var GAME_W = 960;
+            var GAME_H = 720;
+            var canvas = document.getElementById('canvas');
+
+            function getSafeAreaInset(side) {
+                var val = getComputedStyle(document.documentElement).getPropertyValue('env(safe-area-inset-' + side + ')');
+                return parseFloat(val) || 0;
+            }
+
+            function resizeCanvas() {
+                var container = document.getElementById('canvas-container');
+                // Use visualViewport if available (handles soft keyboard)
+                var vw, vh;
+                if (window.visualViewport) {
+                    vw = window.visualViewport.width;
+                    vh = window.visualViewport.height;
+                    // Adjust container to visual viewport (keyboard-aware)
+                    container.style.height = vh + 'px';
+                    container.style.width = vw + 'px';
+                } else {
+                    vw = window.innerWidth;
+                    vh = window.innerHeight || document.documentElement.clientHeight;
+                    container.style.height = '';
+                    container.style.width = '';
+                }
+
+                // Subtract safe-area insets for notched devices
+                var insetLeft = getSafeAreaInset('left');
+                var insetRight = getSafeAreaInset('right');
+                var insetTop = getSafeAreaInset('top');
+                var insetBottom = getSafeAreaInset('bottom');
+                vw -= (insetLeft + insetRight);
+                vh -= (insetTop + insetBottom);
+
+                var scale = Math.min(vw / GAME_W, vh / GAME_H);
+                canvas.style.transform = 'scale(' + scale + ')';
+            }
+
+            window.addEventListener('resize', resizeCanvas);
+            window.addEventListener('orientationchange', function() {
+                setTimeout(resizeCanvas, 100);
+                // iOS Safari sometimes reports wrong values initially; fire again after delay
+                setTimeout(resizeCanvas, 400);
+            });
+            if (window.visualViewport) {
+                window.visualViewport.addEventListener('resize', resizeCanvas);
+            }
+            // Initial resize after a small delay to ensure canvas is ready
+            setTimeout(resizeCanvas, 50);
+
+            // ── Keyboard bridge (textarea → canvas synthetic events) ──
+            var textCapture = document.getElementById('text-capture');
+
+            textCapture.addEventListener('input', function(e) {
+                var val = textCapture.value;
+                if (val.length === 0) return;
+
+                // Get the last character typed
+                var ch = val[val.length - 1];
+                var charCode = ch.charCodeAt(0);
+
+                // Map common chars to KeyboardKey codes that raylib/emscripten expects
+                var keyCode = charCode;
+                // Letters: charCode for lowercase a-z = 97-122, KeyboardKey uses uppercase 65-90
+                if (charCode >= 97 && charCode <= 122) {
+                    keyCode = charCode - 32; // uppercase
+                } else if (charCode >= 65 && charCode <= 90) {
+                    keyCode = charCode; // already uppercase
+                }
+
+                // Dispatch keydown (to window — RGFW listens on window with capture)
+                window.dispatchEvent(new KeyboardEvent('keydown', {
+                    key: ch,
+                    code: 'Key' + ch.toUpperCase(),
+                    keyCode: keyCode,
+                    charCode: charCode,
+                    which: keyCode,
+                    bubbles: true,
+                    cancelable: true
+                }));
+
+                // Dispatch keypress (for character input)
+                window.dispatchEvent(new KeyboardEvent('keypress', {
+                    key: ch,
+                    code: 'Key' + ch.toUpperCase(),
+                    keyCode: charCode,
+                    charCode: charCode,
+                    which: charCode,
+                    bubbles: true,
+                    cancelable: true
+                }));
+
+                // Dispatch keyup
+                window.dispatchEvent(new KeyboardEvent('keyup', {
+                    key: ch,
+                    code: 'Key' + ch.toUpperCase(),
+                    keyCode: keyCode,
+                    charCode: charCode,
+                    which: keyCode,
+                    bubbles: true,
+                    cancelable: true
+                }));
+
+                // Clear textarea for next input
+                textCapture.value = '';
+            });
+
+            // Prevent textarea from stealing focus on desktop
+            if (!window.isTouchDevice) {
+                textCapture.style.display = 'none';
+            }
+
+            // ── Module setup ──
+            var Module = {
+                print: (function() {
+                    var element = document.getElementById('output');
+                    if (element) element.value = '';
+                    return function(text) {
+                        if (arguments.length > 1) text = Array.prototype.slice.call(arguments).join(' ');
+                        console.log(text);
+                        if (element) {
+                          element.value += text + "\n";
+                          element.scrollTop = element.scrollHeight;
+                        }
+                    };
+                })(),
+                canvas: (function() {
+                    return document.getElementById('canvas');
+                })(),
+                postRun: [function() {
+                    // Trigger initial resize now that canvas is active
+                    resizeCanvas();
+                }]
+            };
+        </script>
+        {{{ SCRIPT }}}
+    </body>
+</html>

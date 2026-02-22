@@ -1,0 +1,7 @@
+# Nim build cache
+nimcache/
+*.exe
+*.out
+
+# OS
+.DS_Store
