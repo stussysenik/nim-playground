@@ -1,8 +1,8 @@
-## LazyVim Trainer v2 — Adaptive Shortcut Training Game
+## LazyVim Trainer v3 — Adaptive Shortcut Training Game
 ## Compile: nim c -r -d:release -p:~/.nimble/pkgs2/naylib-26.08.0-19dd4e7e34c705c677e89b3a6516846c9f2e0125 lazyvim_trainer.nim
 
 import raylib
-import std/[strutils, algorithm, times, math]
+import std/[strutils, algorithm, times, math, random, options]
 
 # ── Constants ──────────────────────────────────────────────────────────────────
 
@@ -45,20 +45,36 @@ let
   # Text — high contrast white/silver
   colText = Color(r: 240, g: 240, b: 255, a: 255)     # bright white
   colSubtext = Color(r: 180, g: 185, b: 210, a: 255)  # light silver
-  colOverlay = Color(r: 120, g: 125, b: 155, a: 255)  # muted hint
+  colOverlay = Color(r: 145, g: 150, b: 180, a: 255)  # muted hint (WCAG AA 4.6:1)
   # Vibrant accents — FULL saturation
   colGreen = Color(r: 0, g: 230, b: 64, a: 255)       # electric green (cursor/correct)
   colRed = Color(r: 255, g: 50, b: 50, a: 255)        # vivid red (error/wrong)
   colYellow = Color(r: 255, g: 200, b: 0, a: 255)     # gold (target/destination)
-  colBlue = Color(r: 60, g: 130, b: 255, a: 255)      # bold blue (functions/nav)
-  colMauve = Color(r: 180, g: 80, b: 255, a: 255)     # vivid purple (keywords/mode)
+  colBlue = Color(r: 100, g: 160, b: 255, a: 255)      # bold blue (functions/nav, WCAG AA 5.2:1)
+  colMauve = Color(r: 200, g: 130, b: 255, a: 255)     # vivid purple (keywords/mode, WCAG AA 4.8:1)
   colTeal = Color(r: 0, g: 210, b: 200, a: 255)       # bright cyan
   colPeach = Color(r: 255, g: 140, b: 50, a: 255)     # orange (numbers/energy)
-  colSky = Color(r: 50, g: 190, b: 255, a: 255)       # sky blue (operators)
+  colSky = Color(r: 100, g: 210, b: 255, a: 255)       # sky blue (operators, WCAG AA 5.0:1)
   # XP / progression
   colXpBar = Color(r: 0, g: 200, b: 255, a: 255)      # cyan XP bar
   colXpBg = Color(r: 30, g: 35, b: 55, a: 255)        # XP bar background
   colLevelUp = Color(r: 255, g: 220, b: 0, a: 255)    # gold level-up
+
+proc relativeLuminance(c: Color): float =
+  let r = float(c.r) / 255.0
+  let g = float(c.g) / 255.0
+  let b = float(c.b) / 255.0
+  let rl = if r <= 0.03928: r / 12.92 else: pow((r + 0.055) / 1.055, 2.4)
+  let gl = if g <= 0.03928: g / 12.92 else: pow((g + 0.055) / 1.055, 2.4)
+  let bl = if b <= 0.03928: b / 12.92 else: pow((b + 0.055) / 1.055, 2.4)
+  return 0.2126 * rl + 0.7152 * gl + 0.0722 * bl
+
+proc contrastRatio(fg, bg: Color): float =
+  let l1 = relativeLuminance(fg)
+  let l2 = relativeLuminance(bg)
+  let lighter = max(l1, l2)
+  let darker = min(l1, l2)
+  return (lighter + 0.05) / (darker + 0.05)
 
 # ── Types ──────────────────────────────────────────────────────────────────────
 
@@ -79,7 +95,7 @@ type
   ViewMode = enum vmWord, vmChar
 
   GameScreen = enum
-    scrMainMenu, scrHelp, scrSkillTree,
+    scrMainMenu, scrHelp, scrSkillTree, scrPracticeSelect,
     scrDrillPlaying, scrDrillCorrect, scrDrillWrong, scrDrillShowAnswer, scrDrillFeedback, scrDrillComplete,
     scrWorkflowPlaying, scrWorkflowStepDone, scrWorkflowComplete,
     scrPairPlaying, scrPairFeedback, scrPairComplete
@@ -188,6 +204,453 @@ type
     levelUpTimer: float  # >0 means showing level-up animation
     # Session time
     sessionStart: float
+    # Practice selection
+    practiceSelected: seq[bool]    # per-drill toggle
+    practiceTierFilter: int        # -1=all, 0-3=specific tier
+    practiceScrollY: int           # scroll offset
+    practiceMode: bool             # true when running a custom practice session
+    # Random state
+    rng: Rand
+    # Procedural drill variant cache
+    cachedDrill: DrillChallenge
+    cachedDrillIdx: int  # which drillIdx this cache is for (-1 = none)
+
+# ── VNode Layout Engine ──────────────────────────────────────────────────────
+
+type
+  Anchor = enum anchorStart, anchorCenter, anchorEnd
+
+  EdgeInsets = object
+    top, right, bottom, left: float32
+
+  VStyle = object
+    bgColor, fgColor, borderColor: Color
+    borderWidth, cornerRadius: float32
+    padding, margin: EdgeInsets
+    minWidth, minHeight, maxWidth, maxHeight: float32
+    flex: float32          # 0=fixed, >0=proportional fill
+    alignH, alignV: Anchor
+    opacity: float32       # 0.0-1.0
+
+  VNodeKind = enum
+    vnBox, vnRow, vnText, vnRect, vnRoundRect, vnSpacer, vnOverlay, vnClickable
+
+  LayoutBox = object
+    x, y, w, h: float32
+
+  VNode = ref object
+    style: VStyle
+    layout: LayoutBox
+    case kind: VNodeKind
+    of vnBox, vnRow, vnOverlay:
+      children: seq[VNode]
+      gap: float32
+    of vnText:
+      text: string
+      fontSz: int32
+    of vnRect, vnRoundRect:
+      fillColor, strokeColor: Color
+      strokeWidth, radius: float32
+    of vnSpacer:
+      spacerW, spacerH: float32
+    of vnClickable:
+      child: VNode
+      onClick: proc()
+
+proc defaultStyle(): VStyle =
+  VStyle(
+    bgColor: Color(r: 0, g: 0, b: 0, a: 0),
+    fgColor: Color(r: 240, g: 240, b: 255, a: 255),
+    borderColor: Color(r: 0, g: 0, b: 0, a: 0),
+    borderWidth: 0, cornerRadius: 0,
+    padding: EdgeInsets(), margin: EdgeInsets(),
+    minWidth: 0, minHeight: 0, maxWidth: 0, maxHeight: 0,
+    flex: 0, alignH: anchorStart, alignV: anchorStart,
+    opacity: 1.0)
+
+# ── VNode Builder DSL ────────────────────────────────────────────────────────
+
+proc vtext(s: string, size: int32 = 18, color: Color = Color(r: 240, g: 240, b: 255, a: 255)): VNode =
+  result = VNode(kind: vnText, text: s, fontSz: size, style: defaultStyle())
+  result.style.fgColor = color
+
+proc vbox(children: varargs[VNode]): VNode =
+  result = VNode(kind: vnBox, children: @children, gap: 0, style: defaultStyle())
+
+proc vboxGap(gap: float32, children: varargs[VNode]): VNode =
+  result = VNode(kind: vnBox, children: @children, gap: gap, style: defaultStyle())
+
+proc vrow(children: varargs[VNode]): VNode =
+  result = VNode(kind: vnRow, children: @children, gap: 0, style: defaultStyle())
+
+proc vrowGap(gap: float32, children: varargs[VNode]): VNode =
+  result = VNode(kind: vnRow, children: @children, gap: gap, style: defaultStyle())
+
+proc vseparator(width: float32 = 0, thickness: float32 = 1, color: Color = Color(r: 58, g: 60, b: 82, a: 255)): VNode =
+  result = VNode(kind: vnRect, fillColor: color, strokeColor: color,
+                 strokeWidth: 0, radius: 0, style: defaultStyle())
+  result.style.minHeight = thickness
+  result.style.maxHeight = thickness
+  if width > 0:
+    result.style.minWidth = width
+  else:
+    result.style.flex = 1.0
+
+proc vspacer(w: float32 = 0, h: float32 = 0): VNode =
+  VNode(kind: vnSpacer, spacerW: w, spacerH: h, style: defaultStyle())
+
+proc vroundRect(w, h, r: float32, fill: Color): VNode =
+  result = VNode(kind: vnRoundRect, fillColor: fill, strokeColor: Color(r: 0, g: 0, b: 0, a: 0),
+                 strokeWidth: 0, radius: r, style: defaultStyle())
+  result.style.minWidth = w
+  result.style.minHeight = h
+
+proc vrect(w, h: float32, fill: Color): VNode =
+  result = VNode(kind: vnRect, fillColor: fill, strokeColor: Color(r: 0, g: 0, b: 0, a: 0),
+                 strokeWidth: 0, radius: 0, style: defaultStyle())
+  result.style.minWidth = w
+  result.style.minHeight = h
+
+proc voverlay(children: varargs[VNode]): VNode =
+  VNode(kind: vnOverlay, children: @children, gap: 0, style: defaultStyle())
+
+proc vclickable(child: VNode, handler: proc()): VNode =
+  VNode(kind: vnClickable, child: child, onClick: handler, style: defaultStyle())
+
+# ── VNode Style Modifiers ────────────────────────────────────────────────────
+
+proc withPadding(node: VNode, all: float32): VNode =
+  node.style.padding = EdgeInsets(top: all, right: all, bottom: all, left: all)
+  return node
+
+proc withPaddingXY(node: VNode, x, y: float32): VNode =
+  node.style.padding = EdgeInsets(top: y, right: x, bottom: y, left: x)
+  return node
+
+proc withBg(node: VNode, color: Color): VNode =
+  node.style.bgColor = color
+  return node
+
+proc withFlex(node: VNode, flex: float32 = 1.0): VNode =
+  node.style.flex = flex
+  return node
+
+proc withAlign(node: VNode, h, v: Anchor): VNode =
+  node.style.alignH = h
+  node.style.alignV = v
+  return node
+
+proc withAlignH(node: VNode, h: Anchor): VNode =
+  node.style.alignH = h
+  return node
+
+proc withAlignV(node: VNode, v: Anchor): VNode =
+  node.style.alignV = v
+  return node
+
+proc withOpacity(node: VNode, alpha: float32): VNode =
+  node.style.opacity = alpha
+  return node
+
+proc withMinSize(node: VNode, w, h: float32): VNode =
+  node.style.minWidth = w
+  node.style.minHeight = h
+  return node
+
+proc withMaxSize(node: VNode, w, h: float32): VNode =
+  node.style.maxWidth = w
+  node.style.maxHeight = h
+  return node
+
+proc withBorder(node: VNode, color: Color, width: float32 = 1.0): VNode =
+  node.style.borderColor = color
+  node.style.borderWidth = width
+  return node
+
+proc withCornerRadius(node: VNode, r: float32): VNode =
+  node.style.cornerRadius = r
+  return node
+
+proc withFgColor(node: VNode, color: Color): VNode =
+  node.style.fgColor = color
+  return node
+
+# ── VNode Layout Engine (measure + place) ────────────────────────────────────
+
+proc measure(node: VNode, availW, availH: float32) =
+  let pad = node.style.padding
+  let innerW = availW - pad.left - pad.right
+  let innerH = availH - pad.top - pad.bottom
+
+  case node.kind
+  of vnText:
+    let tw = float32(measureText(node.text, node.fontSz))
+    let th = float32(node.fontSz)
+    node.layout.w = tw + pad.left + pad.right
+    node.layout.h = th + pad.top + pad.bottom
+
+  of vnBox:
+    var totalH: float32 = 0
+    var maxW: float32 = 0
+    for i, child in node.children:
+      measure(child, innerW, innerH)
+      totalH += child.layout.h
+      if i > 0: totalH += node.gap
+      maxW = max(maxW, child.layout.w)
+    node.layout.w = maxW + pad.left + pad.right
+    node.layout.h = totalH + pad.top + pad.bottom
+
+  of vnRow:
+    var totalW: float32 = 0
+    var maxH: float32 = 0
+    for i, child in node.children:
+      measure(child, innerW, innerH)
+      totalW += child.layout.w
+      if i > 0: totalW += node.gap
+      maxH = max(maxH, child.layout.h)
+    node.layout.w = totalW + pad.left + pad.right
+    node.layout.h = maxH + pad.top + pad.bottom
+
+  of vnOverlay:
+    var maxW: float32 = 0
+    var maxH: float32 = 0
+    for child in node.children:
+      measure(child, innerW, innerH)
+      maxW = max(maxW, child.layout.w)
+      maxH = max(maxH, child.layout.h)
+    node.layout.w = maxW + pad.left + pad.right
+    node.layout.h = maxH + pad.top + pad.bottom
+
+  of vnSpacer:
+    node.layout.w = node.spacerW
+    node.layout.h = node.spacerH
+
+  of vnRect, vnRoundRect:
+    node.layout.w = node.style.minWidth + pad.left + pad.right
+    node.layout.h = node.style.minHeight + pad.top + pad.bottom
+
+  of vnClickable:
+    measure(node.child, innerW, innerH)
+    node.layout.w = node.child.layout.w + pad.left + pad.right
+    node.layout.h = node.child.layout.h + pad.top + pad.bottom
+
+  # Apply min/max constraints
+  if node.style.minWidth > 0: node.layout.w = max(node.layout.w, node.style.minWidth)
+  if node.style.minHeight > 0: node.layout.h = max(node.layout.h, node.style.minHeight)
+  if node.style.maxWidth > 0: node.layout.w = min(node.layout.w, node.style.maxWidth)
+  if node.style.maxHeight > 0: node.layout.h = min(node.layout.h, node.style.maxHeight)
+
+proc place(node: VNode, x, y, allocW, allocH: float32) =
+  let pad = node.style.padding
+
+  # Determine actual node size (use allocated size if flex)
+  let nodeW = if node.style.flex > 0: allocW else: node.layout.w
+  let nodeH = if node.style.flex > 0: allocH else: node.layout.h
+  node.layout.w = nodeW
+  node.layout.h = nodeH
+
+  # Position within parent based on alignment
+  node.layout.x = case node.style.alignH
+    of anchorStart: x
+    of anchorCenter: x + (allocW - nodeW) / 2
+    of anchorEnd: x + allocW - nodeW
+  node.layout.y = case node.style.alignV
+    of anchorStart: y
+    of anchorCenter: y + (allocH - nodeH) / 2
+    of anchorEnd: y + allocH - nodeH
+
+  let innerX = node.layout.x + pad.left
+  let innerY = node.layout.y + pad.top
+  let innerW = nodeW - pad.left - pad.right
+  let innerH = nodeH - pad.top - pad.bottom
+
+  case node.kind
+  of vnBox:
+    # Calculate flex distribution
+    var fixedH: float32 = 0
+    var totalFlex: float32 = 0
+    var gapTotal = float32(max(node.children.len - 1, 0)) * node.gap
+    for child in node.children:
+      if child.style.flex > 0:
+        totalFlex += child.style.flex
+      else:
+        fixedH += child.layout.h
+    let availFlex = max(innerH - fixedH - gapTotal, 0)
+
+    var cy = innerY
+    for child in node.children:
+      let childH = if child.style.flex > 0 and totalFlex > 0:
+        availFlex * (child.style.flex / totalFlex)
+      else:
+        child.layout.h
+      place(child, innerX, cy, innerW, childH)
+      cy += child.layout.h + node.gap
+
+  of vnRow:
+    # Calculate flex distribution
+    var fixedW: float32 = 0
+    var totalFlex: float32 = 0
+    var gapTotal = float32(max(node.children.len - 1, 0)) * node.gap
+    for child in node.children:
+      if child.style.flex > 0:
+        totalFlex += child.style.flex
+      else:
+        fixedW += child.layout.w
+    let availFlex = max(innerW - fixedW - gapTotal, 0)
+
+    var cx = innerX
+    for child in node.children:
+      let childW = if child.style.flex > 0 and totalFlex > 0:
+        availFlex * (child.style.flex / totalFlex)
+      else:
+        child.layout.w
+      place(child, cx, innerY, childW, innerH)
+      cx += child.layout.w + node.gap
+
+  of vnOverlay:
+    for child in node.children:
+      place(child, innerX, innerY, innerW, innerH)
+
+  of vnClickable:
+    place(node.child, innerX, innerY, innerW, innerH)
+
+  of vnText, vnRect, vnRoundRect, vnSpacer:
+    discard  # leaf nodes, already positioned
+
+# ── VNode Render ─────────────────────────────────────────────────────────────
+
+proc render(node: VNode) =
+  let lx = node.layout.x
+  let ly = node.layout.y
+  let lw = node.layout.w
+  let lh = node.layout.h
+
+  if node.style.opacity <= 0: return
+
+  # Draw background
+  if node.style.bgColor.a > 0:
+    if node.style.cornerRadius > 0:
+      drawRectangleRounded(
+        Rectangle(x: lx, y: ly, width: lw, height: lh),
+        node.style.cornerRadius, 4, node.style.bgColor)
+    else:
+      drawRectangle(int32(lx), int32(ly), int32(lw), int32(lh), node.style.bgColor)
+
+  # Draw border
+  if node.style.borderWidth > 0 and node.style.borderColor.a > 0:
+    if node.style.cornerRadius > 0:
+      drawRectangleRoundedLines(
+        Rectangle(x: lx, y: ly, width: lw, height: lh),
+        node.style.cornerRadius, 4, node.style.borderWidth, node.style.borderColor)
+    else:
+      drawRectangleLines(
+        Rectangle(x: lx, y: ly, width: lw, height: lh),
+        node.style.borderWidth, node.style.borderColor)
+
+  case node.kind
+  of vnText:
+    let pad = node.style.padding
+    drawText(node.text, int32(lx + pad.left), int32(ly + pad.top),
+             node.fontSz, node.style.fgColor)
+
+  of vnBox, vnRow, vnOverlay:
+    for child in node.children:
+      render(child)
+
+  of vnRect:
+    drawRectangle(int32(lx), int32(ly), int32(lw), int32(lh), node.fillColor)
+    if node.strokeWidth > 0:
+      drawRectangleLines(
+        Rectangle(x: lx, y: ly, width: lw, height: lh),
+        node.strokeWidth, node.strokeColor)
+
+  of vnRoundRect:
+    drawRectangleRounded(
+      Rectangle(x: lx, y: ly, width: lw, height: lh),
+      node.radius, 4, node.fillColor)
+    if node.strokeWidth > 0:
+      drawRectangleRoundedLines(
+        Rectangle(x: lx, y: ly, width: lw, height: lh),
+        node.radius, 4, node.strokeWidth, node.strokeColor)
+
+  of vnSpacer:
+    discard
+
+  of vnClickable:
+    render(node.child)
+
+# ── VNode Hit Testing ────────────────────────────────────────────────────────
+
+proc hitTest(node: VNode, mx, my: float32): bool =
+  mx >= node.layout.x and mx < node.layout.x + node.layout.w and
+  my >= node.layout.y and my < node.layout.y + node.layout.h
+
+proc handleClicks(node: VNode, mx, my: float32) =
+  if not hitTest(node, mx, my): return
+  case node.kind
+  of vnClickable:
+    if not node.onClick.isNil:
+      node.onClick()
+  of vnBox, vnRow, vnOverlay:
+    for child in node.children:
+      handleClicks(child, mx, my)
+  else:
+    discard
+
+# ── VNode Tree Utilities ────────────────────────────────────────────────────
+
+proc mapTree(node: VNode, f: proc(n: VNode): VNode): VNode =
+  let mapped = f(node)
+  case mapped.kind
+  of vnBox, vnRow, vnOverlay:
+    for i in 0..<mapped.children.len:
+      mapped.children[i] = mapTree(mapped.children[i], f)
+  of vnClickable:
+    mapped.child = mapTree(mapped.child, f)
+  else:
+    discard
+  return mapped
+
+proc layoutAndRender(tree: VNode, screenW, screenH: float32) =
+  measure(tree, screenW, screenH)
+  place(tree, 0, 0, screenW, screenH)
+  render(tree)
+
+# ── Category Theory Patterns ────────────────────────────────────────────────
+
+type
+  Lens[S, A] = object
+    get: proc(s: S): A
+    setter: proc(s: S, a: A): S
+
+proc over[S, A](lens: Lens[S, A], s: S, f: proc(a: A): A): S =
+  lens.setter(s, f(lens.get(s)))
+
+# ── Event System Types ──────────────────────────────────────────────────────
+
+type
+  EventKind = enum
+    evTick, evKeyPress, evCharInput, evMouseClick, evEscape, evTabToggle,
+    evMenuSelect, evDrillAnswer, evPairChoice, evTimerExpired,
+    evStartPractice, evToggleDrill, evFilterTier, evSelectAll, evDeselectAll
+
+  Event = object
+    case kind: EventKind
+    of evTick: dt: float32
+    of evKeyPress: key: KeyboardKey
+    of evCharInput: ch: char
+    of evMouseClick: mx, my: float32
+    of evMenuSelect: menuIdx: int
+    of evDrillAnswer:
+      typed: string
+      correct: bool
+    of evPairChoice: choice: char
+    of evToggleDrill: drillId: int
+    of evFilterTier: tier: int
+    of evEscape, evTabToggle, evTimerExpired, evStartPractice,
+       evSelectAll, evDeselectAll: discard
+
+  Reducer = proc(game: var Game, event: Event)
 
 # ── Touch / Mobile Support ────────────────────────────────────────────────────
 
@@ -360,16 +823,23 @@ proc drillAccuracy(stats: ShortcutStats): float =
   if stats.totalAttempts == 0: return 0.0
   return stats.correctCount.float / stats.totalAttempts.float
 
-proc buildDrillQueue(game: var Game, sessionTime: float) =
+proc buildDrillQueue(game: var Game, sessionTime: float, filter: seq[bool] = @[]) =
   ## Sort drills by urgency: <60% accuracy first, then overdue, then unseen
+  ## If filter is non-empty, only include drills where filter[i] == true
   type DrillSort = tuple[urgency: int, overdue: float, idx: int]
   var sortable: seq[DrillSort] = @[]
+  let useFilter = filter.len > 0
 
   for i in 0..<game.drills.len:
-    # Only include drills from unlocked tiers
-    let tier = game.drills[i].tier
-    if not game.tierUnlocked[ord(tier)]:
-      continue
+    # If filter is provided, use it (skip tier gate checks)
+    if useFilter:
+      if i >= filter.len or not filter[i]:
+        continue
+    else:
+      # Only include drills from unlocked tiers
+      let tier = game.drills[i].tier
+      if not game.tierUnlocked[ord(tier)]:
+        continue
     let stats = game.drillStats[i]
     let acc = drillAccuracy(stats)
     var urgency = 0
@@ -1317,6 +1787,368 @@ proc initDrills(): seq[DrillChallenge] =
     cursorRow: 2, cursorCol: 0, targetRow: 2, targetCol: 0)
 
 
+# ── Procedural Drill Generation ──────────────────────────────────────────────
+
+type
+  MotionKind = enum
+    mkNextWord, mkPrevWord, mkEndWord,          # w, b, e
+    mkLineStart, mkLineEnd, mkFirstNonBlank,    # 0, $, ^
+    mkFirstRow, mkLastRow,                       # gg, G
+    mkNextPara, mkPrevPara,                      # }, {
+    mkMatchBracket,                              # %
+    mkFindChar, mkTillChar,                      # f, t
+    mkHalfPageDown, mkHalfPageUp,               # C-d, C-u
+    mkInPlace,                                   # K, V, dd, yy, gcc, etc.
+    mkSearchForward, mkSearchBackward,           # /, ?, *, #, n, N
+    mkJumpBack, mkJumpForward,                   # C-o, C-i
+    mkLspJump,                                   # gd, gr
+    mkCustom                                     # leader-prefixed
+
+  ShortcutSemantics = object
+    motion: MotionKind
+    needsBrackets, needsBlankRow, needsMultipleWords: bool
+    needsFunctions, needsStrings: bool
+
+# Vocabulary pools for procedural grid generation
+const
+  procFuncNames = ["parse", "fetch", "render", "build", "init", "setup",
+                   "handle", "process", "validate", "transform", "encode",
+                   "decode", "load", "save", "open", "close", "read",
+                   "write", "send", "recv"]
+  procVarNames = ["data", "buf", "val", "res", "item", "node", "key",
+                  "idx", "ptr", "ctx", "cfg", "err", "msg", "src",
+                  "dst", "tmp", "out", "acc", "cnt", "len"]
+  procTypeNames = ["int", "str", "bool", "f64", "Node", "Data",
+                   "List", "Map", "Vec", "Opt", "Err", "Buf",
+                   "Path", "File", "Cfg", "Req"]
+  procKeywords = ["let", "const", "fn", "if", "else", "for", "while",
+                  "ret", "use", "mod", "pub", "mut", "match", "type"]
+  procStringLits = ["\"ok\"", "\"err\"", "\"hi\"", "\"no\"", "\"yes\"",
+                    "\"nil\"", "\"\"", "\"x\"", "\"data\"", "\"cfg\""]
+  procNumbers = ["0", "1", "42", "100", "255", "10", "7", "3", "99", "64"]
+
+proc genFunctionDef(rng: var Rand): CellGrid =
+  let fnName = procFuncNames[rng.rand(procFuncNames.high)]
+  let param1 = procVarNames[rng.rand(procVarNames.high)]
+  let param2 = procVarNames[rng.rand(procVarNames.high)]
+  let retType = procTypeNames[rng.rand(procTypeNames.high)]
+  let body1fn = procFuncNames[rng.rand(procFuncNames.high)]
+  let body2fn = procFuncNames[rng.rand(procFuncNames.high)]
+  let localVar = procVarNames[rng.rand(procVarNames.high)]
+  let numLit = procNumbers[rng.rand(procNumbers.high)]
+  result = [
+    [kw("fn"), fn(fnName), pn("("), vr(param1), pn(","), vr(param2), pn(")"), ty(retType)],
+    [em(), kw("let"), vr(localVar), op("="), fn(body1fn), pn("("), vr(param1), pn(")")],
+    [em(), kw("if"), vr(localVar), op(">"), nm(numLit), pn("{"), em(), em()],
+    [em(), em(), fn(body2fn), pn("("), vr(localVar), pn(")"), pn(";"), em()],
+    [em(), pn("}"), em(), em(), em(), em(), em(), em()],
+    [em(), kw("ret"), vr(localVar), pn(";"), em(), em(), em(), em()],
+    [pn("}"), em(), em(), em(), em(), em(), em(), em()],
+    [em(), em(), em(), em(), em(), em(), em(), em()]
+  ]
+
+proc genIfElseBlock(rng: var Rand): CellGrid =
+  let v1 = procVarNames[rng.rand(procVarNames.high)]
+  let v2 = procVarNames[rng.rand(procVarNames.high)]
+  let fn1 = procFuncNames[rng.rand(procFuncNames.high)]
+  let fn2 = procFuncNames[rng.rand(procFuncNames.high)]
+  let fn3 = procFuncNames[rng.rand(procFuncNames.high)]
+  let num1 = procNumbers[rng.rand(procNumbers.high)]
+  let str1 = procStringLits[rng.rand(procStringLits.high)]
+  result = [
+    [kw("let"), vr(v1), op("="), fn(fn1), pn("("), pn(")"), pn(";"), em()],
+    [kw("let"), vr(v2), op("="), nm(num1), pn(";"), em(), em(), em()],
+    [kw("if"), vr(v1), op(">"), vr(v2), pn("{"), em(), em(), em()],
+    [em(), fn(fn2), pn("("), st(str1), pn(")"), pn(";"), em(), em()],
+    [pn("}"), kw("else"), pn("{"), em(), em(), em(), em(), em()],
+    [em(), fn(fn3), pn("("), vr(v1), pn(","), vr(v2), pn(")"), pn(";")],
+    [pn("}"), em(), em(), em(), em(), em(), em(), em()],
+    [em(), em(), em(), em(), em(), em(), em(), em()]
+  ]
+
+proc genForLoop(rng: var Rand): CellGrid =
+  let iterVar = procVarNames[rng.rand(procVarNames.high)]
+  let collection = procVarNames[rng.rand(procVarNames.high)]
+  let fn1 = procFuncNames[rng.rand(procFuncNames.high)]
+  let fn2 = procFuncNames[rng.rand(procFuncNames.high)]
+  let acc = procVarNames[rng.rand(procVarNames.high)]
+  result = [
+    [kw("let"), kw("mut"), vr(acc), op("="), nm("0"), pn(";"), em(), em()],
+    [kw("for"), vr(iterVar), kw("in"), vr(collection), pn("{"), em(), em(), em()],
+    [em(), vr(acc), op("+="), fn(fn1), pn("("), vr(iterVar), pn(")"), pn(";")],
+    [em(), kw("if"), vr(acc), op(">"), nm("100"), pn("{"), em(), em()],
+    [em(), em(), kw("ret"), vr(acc), pn(";"), em(), em(), em()],
+    [em(), pn("}"), em(), em(), em(), em(), em(), em()],
+    [pn("}"), em(), em(), em(), em(), em(), em(), em()],
+    [fn(fn2), pn("("), vr(acc), pn(")"), pn(";"), em(), em(), em()]
+  ]
+
+proc genImportsAndDefs(rng: var Rand): CellGrid =
+  let mod1 = procFuncNames[rng.rand(procFuncNames.high)]
+  let mod2 = procFuncNames[rng.rand(procFuncNames.high)]
+  let v1 = procVarNames[rng.rand(procVarNames.high)]
+  let v2 = procVarNames[rng.rand(procVarNames.high)]
+  let fn1 = procFuncNames[rng.rand(procFuncNames.high)]
+  let t1 = procTypeNames[rng.rand(procTypeNames.high)]
+  let num1 = procNumbers[rng.rand(procNumbers.high)]
+  result = [
+    [kw("use"), st(mod1), pn(";"), em(), em(), em(), em(), em()],
+    [kw("use"), st(mod2), pn(";"), em(), em(), em(), em(), em()],
+    [em(), em(), em(), em(), em(), em(), em(), em()],
+    [kw("const"), vr(v1), pn(":"), ty(t1), op("="), nm(num1), pn(";"), em()],
+    [kw("let"), vr(v2), op("="), fn(fn1), pn("("), vr(v1), pn(")"), pn(";")],
+    [em(), em(), em(), em(), em(), em(), em(), em()],
+    [cm("// " & mod1), em(), em(), em(), em(), em(), em(), em()],
+    [em(), em(), em(), em(), em(), em(), em(), em()]
+  ]
+
+proc genStructDef(rng: var Rand): CellGrid =
+  let typeName = procTypeNames[rng.rand(procTypeNames.high)]
+  let f1 = procVarNames[rng.rand(procVarNames.high)]
+  let f2 = procVarNames[rng.rand(procVarNames.high)]
+  let f3 = procVarNames[rng.rand(procVarNames.high)]
+  let t1 = procTypeNames[rng.rand(procTypeNames.high)]
+  let t2 = procTypeNames[rng.rand(procTypeNames.high)]
+  let t3 = procTypeNames[rng.rand(procTypeNames.high)]
+  result = [
+    [kw("type"), ty(typeName), pn("{"), em(), em(), em(), em(), em()],
+    [em(), vr(f1), pn(":"), ty(t1), pn(","), em(), em(), em()],
+    [em(), vr(f2), pn(":"), ty(t2), pn(","), em(), em(), em()],
+    [em(), vr(f3), pn(":"), ty(t3), pn(","), em(), em(), em()],
+    [pn("}"), em(), em(), em(), em(), em(), em(), em()],
+    [em(), em(), em(), em(), em(), em(), em(), em()],
+    [kw("let"), vr("x"), op("="), ty(typeName), pn("{"), vr(f1), pn(":"), nm("0")],
+    [pn("}"), pn(";"), em(), em(), em(), em(), em(), em()]
+  ]
+
+proc genRandomGrid(rng: var Rand): CellGrid =
+  let choice = rng.rand(4)
+  case choice
+  of 0: return genFunctionDef(rng)
+  of 1: return genIfElseBlock(rng)
+  of 2: return genForLoop(rng)
+  of 3: return genImportsAndDefs(rng)
+  of 4: return genStructDef(rng)
+  else: return genFunctionDef(rng)
+
+proc findNonEmptyCell(grid: CellGrid, rng: var Rand, avoidR, avoidC: int): (int, int) =
+  ## Find a random non-empty cell, avoiding the given position
+  var candidates: seq[(int, int)] = @[]
+  for r in 0..<GridRows:
+    for c in 0..<GridCols:
+      if grid[r][c].text.len > 0 and not (r == avoidR and c == avoidC):
+        candidates.add (r, c)
+  if candidates.len > 0:
+    return candidates[rng.rand(candidates.high)]
+  return (0, 0)
+
+proc findNextWord(grid: CellGrid, r, c: int): (int, int) =
+  ## Find the next non-empty cell after (r,c) reading left-to-right, top-to-bottom
+  var col = c + 1
+  var row = r
+  while row < GridRows:
+    while col < GridCols:
+      if grid[row][col].text.len > 0:
+        return (row, col)
+      col += 1
+    row += 1
+    col = 0
+  return (r, c)  # fallback: no next word
+
+proc findPrevWord(grid: CellGrid, r, c: int): (int, int) =
+  ## Find the previous non-empty cell before (r,c)
+  var col = c - 1
+  var row = r
+  while row >= 0:
+    while col >= 0:
+      if grid[row][col].text.len > 0:
+        return (row, col)
+      col -= 1
+    row -= 1
+    col = GridCols - 1
+  return (r, c)
+
+proc findFirstNonEmpty(grid: CellGrid, row: int): int =
+  for c in 0..<GridCols:
+    if grid[row][c].text.len > 0:
+      return c
+  return 0
+
+proc findLastNonEmpty(grid: CellGrid, row: int): int =
+  for c in countdown(GridCols - 1, 0):
+    if grid[row][c].text.len > 0:
+      return c
+  return 0
+
+proc computeTarget(grid: CellGrid, cursorR, cursorC: int, motion: MotionKind): (int, int) =
+  case motion
+  of mkNextWord: return findNextWord(grid, cursorR, cursorC)
+  of mkPrevWord: return findPrevWord(grid, cursorR, cursorC)
+  of mkEndWord: return (cursorR, findLastNonEmpty(grid, cursorR))
+  of mkLineStart: return (cursorR, 0)
+  of mkLineEnd: return (cursorR, findLastNonEmpty(grid, cursorR))
+  of mkFirstNonBlank: return (cursorR, findFirstNonEmpty(grid, cursorR))
+  of mkFirstRow: return (0, findFirstNonEmpty(grid, 0))
+  of mkLastRow:
+    for r in countdown(GridRows - 1, 0):
+      if grid[r][0].text.len > 0 or findFirstNonEmpty(grid, r) > 0:
+        return (r, findFirstNonEmpty(grid, r))
+    return (GridRows - 1, 0)
+  of mkNextPara:
+    var r = cursorR + 1
+    # Skip non-blank lines
+    while r < GridRows and (grid[r][0].text.len > 0 or findFirstNonEmpty(grid, r) > 0):
+      r += 1
+    # Skip blank lines
+    while r < GridRows and grid[r][0].text.len == 0 and findFirstNonEmpty(grid, r) == 0:
+      r += 1
+    if r >= GridRows: r = GridRows - 1
+    return (r, findFirstNonEmpty(grid, r))
+  of mkPrevPara:
+    var r = cursorR - 1
+    while r > 0 and (grid[r][0].text.len > 0 or findFirstNonEmpty(grid, r) > 0):
+      r -= 1
+    while r > 0 and grid[r][0].text.len == 0 and findFirstNonEmpty(grid, r) == 0:
+      r -= 1
+    if r < 0: r = 0
+    return (r, findFirstNonEmpty(grid, r))
+  of mkHalfPageDown:
+    let target = min(cursorR + 4, GridRows - 1)
+    return (target, cursorC)
+  of mkHalfPageUp:
+    let target = max(cursorR - 4, 0)
+    return (target, cursorC)
+  of mkInPlace: return (cursorR, cursorC)
+  of mkMatchBracket, mkFindChar, mkTillChar, mkSearchForward, mkSearchBackward,
+     mkJumpBack, mkJumpForward, mkLspJump, mkCustom:
+    return (cursorR, cursorC)  # these need context we don't simulate
+
+proc shortcutMotion(shortcut: string): MotionKind =
+  case shortcut
+  of "w": mkNextWord
+  of "b": mkPrevWord
+  of "e": mkEndWord
+  of "0": mkLineStart
+  of "$": mkLineEnd
+  of "^": mkFirstNonBlank
+  of "gg": mkFirstRow
+  of "G": mkLastRow
+  of "}": mkNextPara
+  of "{": mkPrevPara
+  of "%": mkMatchBracket
+  of "<C-d>": mkHalfPageDown
+  of "<C-u>": mkHalfPageUp
+  of "dd", "yy", "p", "u", "V", "gcc", "gbc", "K", "ciw", "<leader>ca",
+     "<leader>cr", "<leader>e", "<leader>ff", "<leader>sg", "<leader>ss",
+     "<leader>sS", "<leader>bd", "]d", "zo", "zc", "za":
+    mkInPlace
+  of "f": mkFindChar
+  of "t": mkTillChar
+  of "/", "?": mkSearchForward
+  of "*": mkSearchForward
+  of "#": mkSearchBackward
+  of "n": mkSearchForward
+  of "N": mkSearchBackward
+  of "<C-o>": mkJumpBack
+  of "<C-i>": mkJumpForward
+  of "gd", "gr": mkLspJump
+  else: mkCustom
+
+proc isValidProceduralDrill(grid: CellGrid, cursorR, cursorC, targetR, targetC: int, motion: MotionKind): bool =
+  # Bounds check
+  if cursorR < 0 or cursorR >= GridRows or cursorC < 0 or cursorC >= GridCols: return false
+  if targetR < 0 or targetR >= GridRows or targetC < 0 or targetC >= GridCols: return false
+  # For movement motions, cursor must differ from target
+  if motion != mkInPlace and cursorR == targetR and cursorC == targetC: return false
+  # Grid should have content at cursor position for movement motions
+  if motion != mkInPlace and grid[cursorR][cursorC].text.len == 0: return false
+  return true
+
+proc generateProceduralDrill(rng: var Rand, drill: DrillChallenge): DrillChallenge =
+  ## Generate a variant of an existing drill with a fresh random grid
+  let motion = shortcutMotion(drill.shortcut)
+  var bestGrid: CellGrid
+  var bestCR, bestCC, bestTR, bestTC: int
+
+  for attempt in 0..9:
+    let grid = genRandomGrid(rng)
+
+    # Place cursor at a sensible position
+    var cursorR, cursorC: int
+    case motion
+    of mkNextWord, mkEndWord, mkLineEnd:
+      # Start somewhere in first half
+      cursorR = rng.rand(3)
+      cursorC = rng.rand(2)
+      # Find a non-empty cell near there
+      for c in cursorC..<GridCols:
+        if grid[cursorR][c].text.len > 0:
+          cursorC = c
+          break
+    of mkPrevWord, mkLineStart, mkFirstNonBlank:
+      # Start somewhere past the beginning
+      cursorR = rng.rand(1..4)
+      cursorC = rng.rand(2..min(5, GridCols - 1))
+      for c in countdown(cursorC, 0):
+        if grid[cursorR][c].text.len > 0:
+          cursorC = c
+          break
+    of mkFirstRow:
+      cursorR = rng.rand(3..6)
+      cursorC = findFirstNonEmpty(grid, cursorR)
+    of mkLastRow:
+      cursorR = rng.rand(0..2)
+      cursorC = findFirstNonEmpty(grid, cursorR)
+    of mkNextPara, mkHalfPageDown:
+      cursorR = rng.rand(0..2)
+      cursorC = findFirstNonEmpty(grid, cursorR)
+    of mkPrevPara, mkHalfPageUp:
+      cursorR = rng.rand(4..6)
+      cursorC = findFirstNonEmpty(grid, cursorR)
+    of mkInPlace:
+      let (r, c) = findNonEmptyCell(grid, rng, -1, -1)
+      cursorR = r
+      cursorC = c
+    else:
+      let (r, c) = findNonEmptyCell(grid, rng, -1, -1)
+      cursorR = r
+      cursorC = c
+
+    let (targetR, targetC) = computeTarget(grid, cursorR, cursorC, motion)
+
+    if isValidProceduralDrill(grid, cursorR, cursorC, targetR, targetC, motion):
+      bestGrid = grid
+      bestCR = cursorR
+      bestCC = cursorC
+      bestTR = targetR
+      bestTC = targetC
+      return DrillChallenge(
+        id: drill.id,
+        description: drill.description,
+        shortcut: drill.shortcut,
+        hint: drill.hint,
+        mnemonic: drill.mnemonic,
+        grid: bestGrid,
+        cursorRow: bestCR, cursorCol: bestCC,
+        targetRow: bestTR, targetCol: bestTC,
+        scope: drill.scope,
+        priority: drill.priority,
+        tier: drill.tier)
+
+  # Fallback: return original drill unchanged
+  return drill
+
+proc maybeGenerateVariant(rng: var Rand, drill: DrillChallenge, stats: ShortcutStats): DrillChallenge =
+  ## After 3+ attempts on a drill, 50% chance to swap in a procedural variant
+  let motion = shortcutMotion(drill.shortcut)
+  # Only generate variants for motions we can simulate
+  if motion in {mkCustom, mkFindChar, mkTillChar, mkMatchBracket,
+                mkSearchForward, mkSearchBackward, mkJumpBack, mkJumpForward, mkLspJump}:
+    return drill
+  if stats.totalAttempts >= 3 and rng.rand(1.0) < 0.5:
+    return generateProceduralDrill(rng, drill)
+  return drill
+
 proc initWorkflows(): seq[WorkflowScenario] =
   result = @[]
 
@@ -1953,9 +2785,24 @@ proc drainInput() =
 proc sessionTime(game: Game): float =
   return epochTime() - game.sessionStart
 
+# ── Practice Selection Init (forward) ─────────────────────────────────────────
+
+proc initPracticeSelected(game: var Game)
+proc practiceSelectedCount(game: Game): int
+
 # ── Update Logic ──────────────────────────────────────────────────────────────
 
+proc refreshDrillVariant(game: var Game) =
+  ## Generate a procedural variant for the current drill if applicable
+  if game.drillIdx < game.drillQueue.len and game.cachedDrillIdx != game.drillIdx:
+    let baseDrill = game.drills[game.drillQueue[game.drillIdx]]
+    let stats = game.drillStats[baseDrill.id]
+    game.cachedDrill = maybeGenerateVariant(game.rng, baseDrill, stats)
+    game.cachedDrillIdx = game.drillIdx
+
 proc currentDrill(game: Game): DrillChallenge =
+  if game.cachedDrillIdx == game.drillIdx and game.drillIdx < game.drillQueue.len:
+    return game.cachedDrill
   if game.drillIdx < game.drillQueue.len:
     return game.drills[game.drillQueue[game.drillIdx]]
   return game.drills[0]
@@ -1974,10 +2821,13 @@ proc currentWorkflowStep(game: Game): WorkflowStep =
 proc activateMenuMode(game: var Game, i: int) =
   case i
   of 0:  # Skill Drill
+    game.practiceMode = false
     game.updateTierAccuracy()
     game.checkTierUnlock()
     game.buildDrillQueue(game.sessionTime)
+    game.cachedDrillIdx = -1  # invalidate cache
     if game.drillQueue.len > 0:
+      game.refreshDrillVariant()
       game.screen = scrDrillPlaying
       game.comboCount = 0
       game.comboActive = false
@@ -2003,6 +2853,9 @@ proc activateMenuMode(game: var Game, i: int) =
       game.skillNodes[j].mastered = s.totalAttempts >= 3 and acc >= 0.8
       game.skillNodes[j].struggling = s.totalAttempts >= 2 and acc < 0.6
     game.screen = scrSkillTree
+  of 4:  # Custom Practice
+    game.initPracticeSelected()
+    game.screen = scrPracticeSelect
   else: discard
 
 proc updateMainMenu(game: var Game) =
@@ -2010,17 +2863,17 @@ proc updateMainMenu(game: var Game) =
   if isKeyPressed(KeyboardKey.H) or isKeyPressed(KeyboardKey.Slash):
     game.screen = scrHelp
     return
-  # Keyboard: 1-4
-  let menuKeys = [KeyboardKey.One, KeyboardKey.Two, KeyboardKey.Three, KeyboardKey.Four]
-  for i in 0..3:
+  # Keyboard: 1-5
+  let menuKeys = [KeyboardKey.One, KeyboardKey.Two, KeyboardKey.Three, KeyboardKey.Four, KeyboardKey.Five]
+  for i in 0..4:
     if isKeyPressed(menuKeys[i]):
       game.activateMenuMode(i)
       return
   # Touch: click on mode cards (same layout as drawMainMenu)
   if isTouchDevice and isMouseButtonPressed(MouseButton.Left):
-    let cardW = 400; let cardH = 110; let gap = 20
-    let startX = (ScreenW - cardW * 2 - gap) div 2; let startY = 150
-    for i in 0..3:
+    let cardW = 400; let cardH = 90; let gap = 16
+    let startX = (ScreenW - cardW * 2 - gap) div 2; let startY = 130
+    for i in 0..4:
       let col = i mod 2; let row = i div 2
       let x = float32(startX + col * (cardW + gap))
       let y = float32(startY + row * (cardH + gap))
@@ -2089,6 +2942,7 @@ proc updateDrillCorrect(game: var Game) =
     if game.drillIdx >= game.drillQueue.len:
       game.screen = scrDrillComplete
     else:
+      game.refreshDrillVariant()
       game.screen = scrDrillPlaying
 
 proc updateDrillWrong(game: var Game) =
@@ -2102,6 +2956,7 @@ proc updateDrillWrong(game: var Game) =
     if game.drillIdx >= game.drillQueue.len:
       game.screen = scrDrillComplete
     else:
+      game.refreshDrillVariant()
       game.screen = scrDrillPlaying
 
 proc updateDrillComplete(game: var Game) =
@@ -2229,36 +3084,346 @@ proc updatePairComplete(game: var Game) =
   elif isTouchDevice and isMouseButtonPressed(MouseButton.Left):
     game.screen = scrMainMenu
 
+# ── Practice Selection ────────────────────────────────────────────────────────
+
+proc initPracticeSelected(game: var Game) =
+  game.practiceSelected = newSeq[bool](game.drills.len)
+  for i in 0..<game.drills.len:
+    game.practiceSelected[i] = true  # all selected by default
+  game.practiceTierFilter = -1  # show all
+  game.practiceScrollY = 0
+
+proc practiceSelectedCount(game: Game): int =
+  for sel in game.practiceSelected:
+    if sel: result += 1
+
+proc updatePracticeSelect(game: var Game) =
+  if isKeyOrTouch(KeyboardKey.Escape):
+    game.screen = scrMainMenu
+    return
+
+  # Drain keys and check for number toggles or action keys
+  if isKeyPressed(KeyboardKey.A):
+    # Select all (visible in current filter)
+    for i in 0..<game.drills.len:
+      if game.practiceTierFilter == -1 or ord(game.drills[i].tier) == game.practiceTierFilter:
+        game.practiceSelected[i] = true
+    return
+
+  if isKeyPressed(KeyboardKey.N):
+    # Select none
+    for i in 0..<game.drills.len:
+      if game.practiceTierFilter == -1 or ord(game.drills[i].tier) == game.practiceTierFilter:
+        game.practiceSelected[i] = false
+    return
+
+  if isKeyPressed(KeyboardKey.S):
+    # Select struggling only (<60% accuracy)
+    for i in 0..<game.drills.len:
+      if game.practiceTierFilter == -1 or ord(game.drills[i].tier) == game.practiceTierFilter:
+        let acc = drillAccuracy(game.drillStats[i])
+        game.practiceSelected[i] = game.drillStats[i].totalAttempts >= 2 and acc < 0.6
+    return
+
+  # Tier filters: F1-F4 or 1-4
+  let filterKeys = [KeyboardKey.F1, KeyboardKey.F2, KeyboardKey.F3, KeyboardKey.F4]
+  for t in 0..3:
+    if isKeyPressed(filterKeys[t]):
+      game.practiceTierFilter = if game.practiceTierFilter == t: -1 else: t
+      game.practiceScrollY = 0
+      return
+
+  # Enter = start practice with selected drills
+  if isKeyOrTouch(KeyboardKey.Enter):
+    if game.practiceSelectedCount > 0:
+      game.practiceMode = true
+      game.cachedDrillIdx = -1
+      game.buildDrillQueue(game.sessionTime, game.practiceSelected)
+      if game.drillQueue.len > 0:
+        game.refreshDrillVariant()
+        game.screen = scrDrillPlaying
+        game.comboCount = 0
+        game.comboActive = false
+        game.resetInputBuffer()
+        showSoftKeyboard()
+      return
+
+  # Scroll with up/down arrows
+  if isKeyPressed(KeyboardKey.Up) or isKeyPressed(KeyboardKey.K):
+    game.practiceScrollY = max(game.practiceScrollY - 1, 0)
+  if isKeyPressed(KeyboardKey.Down) or isKeyPressed(KeyboardKey.J):
+    game.practiceScrollY += 1
+
+  # Click-based toggle on drill rows (touch/mouse)
+  if isMouseButtonPressed(MouseButton.Left):
+    let pos = getMousePosition()
+    let listX = 170.0'f32
+    let listY = 90.0'f32
+    let rowH = 32.0'f32
+    let listW = 560.0'f32
+    let maxVisible = 16
+
+    if pos.x >= listX and pos.x <= listX + listW and pos.y >= listY:
+      # Determine which visible drill was clicked
+      var visIdx = 0
+      for i in 0..<game.drills.len:
+        if game.practiceTierFilter != -1 and ord(game.drills[i].tier) != game.practiceTierFilter:
+          continue
+        if visIdx < game.practiceScrollY:
+          visIdx += 1
+          continue
+        if visIdx - game.practiceScrollY >= maxVisible:
+          break
+        let y = listY + float32(visIdx - game.practiceScrollY) * rowH
+        if pos.y >= y and pos.y < y + rowH:
+          game.practiceSelected[i] = not game.practiceSelected[i]
+          return
+        visIdx += 1
+
+    # Tier filter buttons in left sidebar
+    let tierBtnX = 20.0'f32
+    let tierBtnW = 120.0'f32
+    let tierBtnH = 36.0'f32
+    let tierStartY = 120.0'f32
+    # "All" button
+    if pos.x >= tierBtnX and pos.x <= tierBtnX + tierBtnW:
+      if pos.y >= tierStartY - 40 and pos.y < tierStartY - 40 + tierBtnH:
+        game.practiceTierFilter = -1
+        game.practiceScrollY = 0
+        return
+      for t in 0..3:
+        let ty = tierStartY + float32(t) * (tierBtnH + 8)
+        if pos.y >= ty and pos.y < ty + tierBtnH:
+          game.practiceTierFilter = if game.practiceTierFilter == t: -1 else: t
+          game.practiceScrollY = 0
+          return
+
+    # Bottom action buttons
+    let btnY = float32(ScreenH - 60)
+    let btnH = 40.0'f32
+    let btnW = 140.0'f32
+    let btnStartX = 170.0'f32
+    let btnGap = 20.0'f32
+    if pos.y >= btnY and pos.y < btnY + btnH:
+      # [Select All]
+      if pos.x >= btnStartX and pos.x < btnStartX + btnW:
+        for i in 0..<game.drills.len:
+          if game.practiceTierFilter == -1 or ord(game.drills[i].tier) == game.practiceTierFilter:
+            game.practiceSelected[i] = true
+        return
+      # [None]
+      if pos.x >= btnStartX + btnW + btnGap and pos.x < btnStartX + btnW * 2 + btnGap:
+        for i in 0..<game.drills.len:
+          if game.practiceTierFilter == -1 or ord(game.drills[i].tier) == game.practiceTierFilter:
+            game.practiceSelected[i] = false
+        return
+      # [Struggling]
+      if pos.x >= btnStartX + (btnW + btnGap) * 2 and pos.x < btnStartX + btnW * 3 + btnGap * 2:
+        for i in 0..<game.drills.len:
+          if game.practiceTierFilter == -1 or ord(game.drills[i].tier) == game.practiceTierFilter:
+            let acc = drillAccuracy(game.drillStats[i])
+            game.practiceSelected[i] = game.drillStats[i].totalAttempts >= 2 and acc < 0.6
+        return
+      # [START]
+      let startBtnX = float32(ScreenW) - 170.0
+      if pos.x >= startBtnX and pos.x < startBtnX + btnW:
+        if game.practiceSelectedCount > 0:
+          game.practiceMode = true
+          game.cachedDrillIdx = -1
+          game.buildDrillQueue(game.sessionTime, game.practiceSelected)
+          if game.drillQueue.len > 0:
+            game.refreshDrillVariant()
+            game.screen = scrDrillPlaying
+            game.comboCount = 0
+            game.comboActive = false
+            game.resetInputBuffer()
+            showSoftKeyboard()
+        return
+
+proc drawPracticeSelect(game: Game) =
+  clearBackground(colBase)
+
+  let title = "Custom Practice"
+  let tw = measureText(title, 28)
+  drawText(title, int32((ScreenW - tw) div 2), 20'i32, 28'i32, colMauve)
+
+  let subtitle = "Select shortcuts to practice"
+  let stw = measureText(subtitle, 16)
+  drawText(subtitle, int32((ScreenW - stw) div 2), 55'i32, 16'i32, colSubtext)
+
+  # ── Left sidebar: Tier filters ──
+  let tierBtnX = 20
+  let tierBtnW = 120
+  let tierBtnH = 36
+  let tierStartY = 120
+  let tierNames = ["All", "T1:Fund", "T2:Power", "T3:LazyV", "T4:WFlow"]
+  let tierColors = [colOverlay, colGreen, colBlue, colMauve, colYellow]
+
+  drawText("TIERS", int32(tierBtnX), 90'i32, 16'i32, colSubtext)
+
+  # "All" button
+  let allActive = game.practiceTierFilter == -1
+  let allBg = if allActive: colSurface2 else: colSurface0
+  drawRectangleRounded(
+    Rectangle(x: float32(tierBtnX), y: float32(tierStartY - 40), width: float32(tierBtnW), height: float32(tierBtnH)),
+    0.3, 4, allBg)
+  drawText(tierNames[0], int32(tierBtnX + 10), int32(tierStartY - 30), 16'i32,
+    if allActive: colText else: colOverlay)
+
+  for t in 0..3:
+    let y = tierStartY + t * (tierBtnH + 8)
+    let active = game.practiceTierFilter == t
+    let bg = if active: colSurface2 else: colSurface0
+    drawRectangleRounded(
+      Rectangle(x: float32(tierBtnX), y: float32(y), width: float32(tierBtnW), height: float32(tierBtnH)),
+      0.3, 4, bg)
+    drawRectangle(int32(tierBtnX), int32(y), 4'i32, int32(tierBtnH), tierColors[t + 1])
+    drawText(tierNames[t + 1], int32(tierBtnX + 10), int32(y + 10), 14'i32,
+      if active: colText else: colOverlay)
+
+  # ── Center: Shortcut list ──
+  let listX = 170
+  let listY = 90
+  let rowH = 32
+  let listW = 560
+  let maxVisible = 16
+
+  var visIdx = 0
+  var drawnCount = 0
+  for i in 0..<game.drills.len:
+    let drill = game.drills[i]
+    if game.practiceTierFilter != -1 and ord(drill.tier) != game.practiceTierFilter:
+      continue
+    if visIdx < game.practiceScrollY:
+      visIdx += 1
+      continue
+    if drawnCount >= maxVisible:
+      break
+
+    let y = listY + drawnCount * rowH
+    let selected = game.practiceSelected[i]
+    let rowBg = if drawnCount mod 2 == 0: colSurface0 else: colBase
+    drawRectangle(int32(listX), int32(y), int32(listW), int32(rowH), rowBg)
+
+    # Checkbox
+    let checkMark = if selected: "[x]" else: "[ ]"
+    let checkCol = if selected: colGreen else: colOverlay
+    drawText(checkMark, int32(listX + 8), int32(y + 8), 14'i32, checkCol)
+
+    # Shortcut
+    drawText(drill.shortcut, int32(listX + 50), int32(y + 8), 14'i32, colXpBar)
+
+    # Description (truncated)
+    let desc = if drill.description.len > 35: drill.description[0..34] & "..." else: drill.description
+    drawText(desc, int32(listX + 130), int32(y + 8), 14'i32, colSubtext)
+
+    # Tier badge
+    let tLabel = "T" & $(ord(drill.tier) + 1)
+    let tCol = tierColor(drill.tier)
+    drawText(tLabel, int32(listX + listW - 40), int32(y + 8), 14'i32, tCol)
+
+    # Accuracy (if attempted)
+    let stats = game.drillStats[i]
+    if stats.totalAttempts > 0:
+      let acc = int(drillAccuracy(stats) * 100)
+      let accText = $acc & "%"
+      let accCol = if acc >= 80: colGreen elif acc >= 50: colYellow else: colRed
+      let aw = measureText(accText, 12)
+      drawText(accText, int32(listX + listW - 80 - aw), int32(y + 10), 12'i32, accCol)
+
+    visIdx += 1
+    drawnCount += 1
+
+  # ── Right sidebar: Summary ──
+  let sumX = ScreenW - 170
+  drawText("SUMMARY", int32(sumX + 10), 90'i32, 16'i32, colSubtext)
+
+  let selCount = game.practiceSelectedCount
+  let selText = $selCount & "/" & $game.drills.len
+  drawText(selText, int32(sumX + 10), 120'i32, 22'i32, colText)
+  drawText("selected", int32(sumX + 10), 148'i32, 14'i32, colOverlay)
+
+  # Per-tier counts
+  var tcy = 180
+  for t in 0..3:
+    var tierSel = 0
+    var tierTotal = 0
+    for i in 0..<game.drills.len:
+      if ord(game.drills[i].tier) == t:
+        tierTotal += 1
+        if game.practiceSelected[i]: tierSel += 1
+    let tText = "T" & $(t + 1) & ": " & $tierSel & "/" & $tierTotal
+    drawText(tText, int32(sumX + 10), int32(tcy), 14'i32, tierColor(SkillTier(t)))
+    tcy += 22
+
+  # ── Bottom bar: Action buttons ──
+  let btnY = ScreenH - 60
+  let btnH = 40
+  let btnW = 140
+  let btnStartX = listX
+  let btnGap = 20
+
+  let actions = ["Select All", "None", "Struggling"]
+  let actionCols = [colSubtext, colSubtext, colRed]
+  for a in 0..2:
+    let bx = btnStartX + a * (btnW + btnGap)
+    drawRectangleRounded(
+      Rectangle(x: float32(bx), y: float32(btnY), width: float32(btnW), height: float32(btnH)),
+      0.3, 4, colSurface0)
+    let atw = measureText(actions[a], 16)
+    drawText(actions[a], int32(bx + (btnW - atw) div 2), int32(btnY + 12), 16'i32, actionCols[a])
+
+  # START button (prominent)
+  let startBtnX = ScreenW - 170
+  let startEnabled = selCount > 0
+  let startBg = if startEnabled: colGreen else: colSurface1
+  let startFg = if startEnabled: colBase else: colOverlay
+  drawRectangleRounded(
+    Rectangle(x: float32(startBtnX), y: float32(btnY), width: float32(btnW), height: float32(btnH)),
+    0.3, 4, startBg)
+  let startLabel = "START"
+  let slw = measureText(startLabel, 20)
+  drawText(startLabel, int32(startBtnX + (btnW - slw) div 2), int32(btnY + 10), 20'i32, startFg)
+
+  # Help hints
+  let hintText = "A=All  N=None  S=Struggling  F1-F4=Filter  Enter=Start  ESC=Back"
+  let htw = measureText(hintText, 12)
+  drawText(hintText, int32((ScreenW - htw) div 2), int32(ScreenH - 16), 12'i32, colOverlay)
+
+# Forward declarations for VNode view functions
+proc drawMargins(game: Game)
+
 # ── Drawing Helpers ───────────────────────────────────────────────────────────
 
 proc drawTopBar(game: Game) =
   drawRectangle(0'i32, 0'i32, ScreenW, TopBarH, colSurface0)
 
   # Mode tabs
-  let modes = ["1:Drill", "2:Workflow", "3:Pairs", "4:Tree"]
-  let modeColors = [colGreen, colBlue, colMauve, colYellow]
-  let tabW = 100
-  for i in 0..3:
-    let x = 10 + i * (tabW + 6)
+  let modes = ["1:Drill", "2:Wflow", "3:Pairs", "4:Tree", "5:Prac"]
+  let modeColors = [colGreen, colBlue, colMauve, colYellow, colTeal]
+  let tabW = 86
+  for i in 0..4:
+    let x = 10 + i * (tabW + 5)
     let isActive = case game.screen
       of scrDrillPlaying, scrDrillCorrect, scrDrillWrong, scrDrillShowAnswer,
          scrDrillFeedback, scrDrillComplete: i == 0
       of scrWorkflowPlaying, scrWorkflowStepDone, scrWorkflowComplete: i == 1
       of scrPairPlaying, scrPairFeedback, scrPairComplete: i == 2
       of scrSkillTree: i == 3
+      of scrPracticeSelect: i == 4
       else: false
     let col = if isActive: modeColors[i] else: Color(r: modeColors[i].r, g: modeColors[i].g, b: modeColors[i].b, a: 60)
     drawRectangleRounded(
       Rectangle(x: float32(x), y: 6, width: float32(tabW), height: 28),
       0.3, 4, col)
     let textCol = if isActive: colBase else: colText
-    let tw = measureText(modes[i], 16)
-    drawText(modes[i], int32(x + (tabW - tw) div 2), 12'i32, 16'i32, textCol)
+    let tw = measureText(modes[i], 14)
+    drawText(modes[i], int32(x + (tabW - tw) div 2), 12'i32, 14'i32, textCol)
 
   # XP bar (below tabs)
   let xpBarX = 10
   let xpBarY = 38
-  let xpBarW = 424  # same width as tabs
+  let xpBarW = 465  # same width as 5 tabs
   let xpBarH = 10
   drawRectangleRounded(
     Rectangle(x: float32(xpBarX), y: float32(xpBarY), width: float32(xpBarW), height: float32(xpBarH)),
@@ -2300,7 +3465,7 @@ proc drawGrid(game: Game, grid: CellGrid, cursorR, cursorC, targetR, targetC: in
   drawRectangle(int32(GridX - 4), int32(GridY - 4), int32(GridW + 8), int32(GridH + 8), colSurface0)
 
   # Pulsing glow intensity (0.5 to 1.0 oscillation)
-  let pulse = 0.65 + 0.35 * sin(raylib.getTime() * 4.0).float
+  let pulse = 0.85 + 0.12 * sin(raylib.getTime() * PI).float  # 0.5Hz gentle breathe
 
   for row in 0..<GridRows:
     let lineNum = $(row + 1)
@@ -2547,7 +3712,7 @@ proc drawHelp(game: Game) =
 
   let sections = [
     ("CONTROLS", colGreen, @[
-      "1-4          Select game mode from menu",
+      "1-5          Select game mode from menu",
       "H or ?       Toggle this help screen",
       "Tab          Toggle WORD/CHAR view (in Drill & Workflow)",
       "ESC          Return to menu from any mode",
@@ -2555,36 +3720,26 @@ proc drawHelp(game: Game) =
     ]),
     ("MODE 1: SKILL DRILL", colGreen, @[
       "Practice individual shortcuts one at a time.",
-      "A code grid shows context. The target shortcut is below.",
-      "Type the exact keys (e.g. 'gd', 'Ctrl+o', '<leader>ff').",
-      "Spaced repetition: missed shortcuts come back sooner.",
-      "Build combos (3+ streak) for bonus points!",
-      "Wrong answer shows what you typed vs correct + mnemonic."
+      "Spaced repetition + combo system for bonus XP.",
+      "Wrong answers show mnemonic + retry sooner."
     ]),
     ("MODE 2: WORKFLOW SIMULATOR", colBlue, @[
-      "Multi-step coding scenarios (2-5 steps each).",
-      "Simulates real tasks: 'debug flow', 'code review', etc.",
-      "Step bar at top tracks progress with checkmarks.",
-      "Complete each step in order. Partial credit per step.",
-      "Press ENTER or SPACE to advance between steps.",
-      "ESC quits the current workflow."
+      "Multi-step real SWE scenarios (2-5 steps each).",
+      "Step bar tracks progress. ESC quits workflow."
     ]),
     ("MODE 3: PAIR SHOWDOWN", colMauve, @[
-      "Binary choice for commonly confused shortcut pairs.",
-      "Read the scenario, then press A or B to choose.",
-      "Example: 'Jump to definition' -> A:gd or B:gr?",
-      "Wrong answers show both explanations + memory trick.",
-      "The opposite pair member is re-tested within 2 rounds.",
-      "Targets: gd/gr, Ctrl+o/Ctrl+i, */# and more."
+      "Binary choice for confused pairs (gd/gr, etc).",
+      "Wrong answers re-test the opposite pair member."
     ]),
     ("MODE 4: SKILL TREE", colYellow, @[
       "Visual overview of all shortcuts across 4 tiers.",
-      "Tier 1: Fundamentals (w, b, f, 0, $, gg, G...)",
-      "Tier 2: Power User (dd, ciw, Ctrl+o, V, gcc...)",
-      "Tier 3: LazyVim (<leader>ff, sg, ss, cr, ca...)",
-      "Tier 4: Workflow Master (unlocked via workflows)",
-      "Green=mastered(>80%), Red=struggling(<60%), Gray=locked.",
-      "Each tier unlocks at 80% accuracy on the previous tier."
+      "Green=mastered(>80%), Red=struggling(<60%).",
+      "Unlock tiers at 80% accuracy on previous tier."
+    ]),
+    ("MODE 5: CUSTOM PRACTICE", colTeal, @[
+      "Choose specific shortcuts to practice.",
+      "Filter by tier, select struggling shortcuts only.",
+      "A=All  N=None  S=Struggling  F1-F4=Filter tier."
     ])
   ]
 
@@ -2605,32 +3760,33 @@ proc drawHelp(game: Game) =
 proc drawMainMenu(game: Game) =
   clearBackground(colBase)
 
-  let title = "LazyVim Trainer v2"
+  let title = "LazyVim Trainer v3"
   let tw = measureText(title, 40)
-  drawText(title, int32((ScreenW - tw) div 2), 40'i32, 40'i32, colMauve)
+  drawText(title, int32((ScreenW - tw) div 2), 30'i32, 40'i32, colMauve)
 
   let subtitle = "Adaptive Shortcut Training"
-  let sw = measureText(subtitle, 20)
-  drawText(subtitle, int32((ScreenW - sw) div 2), 90'i32, 20'i32, colSubtext)
+  let sw = measureText(subtitle, 18)
+  drawText(subtitle, int32((ScreenW - sw) div 2), 78'i32, 18'i32, colSubtext)
 
-  # 4 mode cards
+  # 5 mode cards (3 rows: 2+2+1)
   let cardW = 400
-  let cardH = 110
-  let gap = 20
+  let cardH = 90
+  let gap = 16
   let startX = (ScreenW - cardW * 2 - gap) div 2
-  let startY = 150
+  let startY = 130
 
-  let modeNames = ["Skill Drill", "Workflow Simulator", "Pair Showdown", "Skill Tree"]
+  let modeNames = ["Skill Drill", "Workflow Simulator", "Pair Showdown", "Skill Tree", "Custom Practice"]
   let modeDescs = [
     "Atomic shortcut practice with spaced repetition",
     "Multi-step real SWE scenarios (2-5 steps)",
     "Forced binary choice for confused pairs",
-    "Visual progression view with tier unlocks"
+    "Visual progression view with tier unlocks",
+    "Choose specific shortcuts to practice"
   ]
-  let modeColors = [colGreen, colBlue, colMauve, colYellow]
-  let modeKeys = ["1", "2", "3", "4"]
+  let modeColors = [colGreen, colBlue, colMauve, colYellow, colTeal]
+  let modeKeys = ["1", "2", "3", "4", "5"]
 
-  for i in 0..3:
+  for i in 0..4:
     let col = i mod 2
     let row = i div 2
     let x = startX + col * (cardW + gap)
@@ -2644,43 +3800,46 @@ proc drawMainMenu(game: Game) =
 
     # Number badge
     drawRectangleRounded(
-      Rectangle(x: float32(x + 20), y: float32(y + 12), width: 36, height: 36),
+      Rectangle(x: float32(x + 20), y: float32(y + 10), width: 32, height: 32),
       0.5, 4, modeColors[i])
-    let nw = measureText(modeKeys[i], 22)
-    drawText(modeKeys[i], int32(x + 20 + (36 - nw) div 2), int32(y + 19), 22'i32, colBase)
+    let nw = measureText(modeKeys[i], 20)
+    drawText(modeKeys[i], int32(x + 20 + (32 - nw) div 2), int32(y + 16), 20'i32, colBase)
 
-    drawText(modeNames[i], int32(x + 70), int32(y + 15), 24'i32, colText)
-    drawText(modeDescs[i], int32(x + 70), int32(y + 48), 14'i32, colSubtext)
+    drawText(modeNames[i], int32(x + 66), int32(y + 12), 22'i32, colText)
+    drawText(modeDescs[i], int32(x + 66), int32(y + 40), 14'i32, colSubtext)
 
     # Tier progress / stats
     if i == 0:
       let drillInfo = "Queue: " & $game.drillQueue.len & " drills"
-      drawText(drillInfo, int32(x + 70), int32(y + 75), 14'i32, colOverlay)
+      drawText(drillInfo, int32(x + 66), int32(y + 64), 13'i32, colOverlay)
     elif i == 1:
       let wfInfo = $game.workflows.len & " scenarios"
-      drawText(wfInfo, int32(x + 70), int32(y + 75), 14'i32, colOverlay)
+      drawText(wfInfo, int32(x + 66), int32(y + 64), 13'i32, colOverlay)
     elif i == 2:
       let pairInfo = $game.pairQuestions.len & " questions"
-      drawText(pairInfo, int32(x + 70), int32(y + 75), 14'i32, colOverlay)
+      drawText(pairInfo, int32(x + 66), int32(y + 64), 13'i32, colOverlay)
     elif i == 3:
       var unlockedCount = 0
       for t in 0..3:
         if game.tierUnlocked[t]: unlockedCount += 1
       let treeInfo = $unlockedCount & "/4 tiers unlocked"
-      drawText(treeInfo, int32(x + 70), int32(y + 75), 14'i32, colOverlay)
+      drawText(treeInfo, int32(x + 66), int32(y + 64), 13'i32, colOverlay)
+    elif i == 4:
+      let practiceInfo = $game.drills.len & " shortcuts available"
+      drawText(practiceInfo, int32(x + 66), int32(y + 64), 13'i32, colOverlay)
 
     let keyHint = "[ " & modeKeys[i] & " ]"
-    let khw = measureText(keyHint, 18)
-    drawText(keyHint, int32(x + cardW - khw - 20), int32(y + 45), 18'i32, colOverlay)
+    let khw = measureText(keyHint, 16)
+    drawText(keyHint, int32(x + cardW - khw - 16), int32(y + 36), 16'i32, colOverlay)
 
   # Score display at bottom
   let scoreText = "Total Score: " & $game.score
-  let stw = measureText(scoreText, 24)
-  drawText(scoreText, int32((ScreenW - stw) div 2), int32(ScreenH - 60), 24'i32, colYellow)
+  let stw = measureText(scoreText, 22)
+  drawText(scoreText, int32((ScreenW - stw) div 2), int32(ScreenH - 55), 22'i32, colYellow)
 
   let helpHint = "Press H or ? for help  |  ESC returns to menu from any mode"
   let ehw = measureText(helpHint, 14)
-  drawText(helpHint, int32((ScreenW - ehw) div 2), int32(ScreenH - 30), 14'i32, colOverlay)
+  drawText(helpHint, int32((ScreenW - ehw) div 2), int32(ScreenH - 28), 14'i32, colOverlay)
 
 proc drawDrillScreen(game: Game) =
   clearBackground(colBase)
@@ -2691,7 +3850,6 @@ proc drawDrillScreen(game: Game) =
     game.drawCharGrid(drill.grid, drill.cursorRow, drill.cursorCol, drill.targetRow, drill.targetCol)
   else:
     game.drawGrid(drill.grid, drill.cursorRow, drill.cursorCol, drill.targetRow, drill.targetCol)
-  drawScopeBadge(drill.scope)
 
   # View mode badge (word view)
   if game.viewMode == vmWord:
@@ -2701,6 +3859,9 @@ proc drawDrillScreen(game: Game) =
       Rectangle(x: float32(GridX + GridW - mlw - 16), y: float32(GridY + GridH - 22), width: float32(mlw + 12), height: 18),
       0.5, 4, colOverlay)
     drawText(modeLabel, int32(GridX + GridW - mlw - 10), int32(GridY + GridH - 20), 12'i32, colBase)
+
+  # VNode-based margins (scope, tier, mnemonic / session stats, streak, accuracy)
+  game.drawMargins()
 
   let progress = "Drill [" & $(game.drillIdx + 1) & "/" & $game.drillQueue.len & "]"
   game.drawBottomPanel(drill.description, game.inputBuffer, drill.hint, progress)
@@ -3056,6 +4217,140 @@ proc drawSpecialKeyBar() =
     drawText(btn.label, int32(x + float32((btn.width - tw) div 2)), int32(btnY + (btnH - 18) / 2), 18'i32, textCol)
     x += float32(btn.width + btnGap)
 
+# ── VNode View Functions ─────────────────────────────────────────────────────
+
+proc viewLeftMargin(game: Game): VNode =
+  ## Left margin: scope badge, tier indicator, mnemonic during drills
+  var items: seq[VNode] = @[]
+
+  case game.screen
+  of scrDrillPlaying, scrDrillCorrect, scrDrillWrong, scrDrillShowAnswer, scrDrillFeedback:
+    let drill = game.currentDrill()
+    # Scope badge
+    let scopeCol = scopeColor(drill.scope)
+    items.add vtext(scopeLabel(drill.scope), 12, colBase)
+      .withPaddingXY(8, 3).withBg(scopeCol).withCornerRadius(0.4)
+    items.add vspacer(h = 8)
+    # Tier indicator
+    let tCol = tierColor(drill.tier)
+    items.add vtext(tierLabel(drill.tier), 11, tCol)
+    items.add vspacer(h = 12)
+    # Mnemonic
+    items.add vtext("MEMO", 10, colOverlay)
+    items.add vspacer(h = 4)
+    let memo = drill.mnemonic
+    if memo.len <= 18:
+      items.add vtext(memo, 11, colSubtext)
+    else:
+      items.add vtext(memo[0..min(17, memo.high)], 11, colSubtext)
+      if memo.len > 18:
+        items.add vtext(memo[18..min(35, memo.high)], 11, colSubtext)
+  else:
+    items.add vspacer(h = 10)
+
+  if items.len == 0:
+    return vspacer(w = 160, h = 10)
+
+  result = vboxGap(2, items[0])
+  for i in 1..<items.len:
+    result.children.add items[i]
+  result = result.withPadding(8).withMinSize(160, 200)
+
+proc viewRightMargin(game: Game): VNode =
+  ## Right margin: session stats, streak, accuracy
+  var items: seq[VNode] = @[]
+
+  # Session time
+  let elapsed = int(epochTime() - game.sessionStart)
+  let mins = elapsed div 60
+  let secs = elapsed mod 60
+  items.add vtext("SESSION", 10, colOverlay)
+  items.add vtext($mins & "m " & $secs & "s", 14, colSubtext)
+  items.add vspacer(h = 10)
+
+  # Streak
+  items.add vtext("STREAK", 10, colOverlay)
+  var maxStreak = 0
+  for s in game.drillStats:
+    maxStreak = max(maxStreak, s.bestStreak)
+  items.add vtext($maxStreak, 18, colGreen)
+  items.add vspacer(h = 10)
+
+  # Overall accuracy
+  var totalAttempts = 0
+  var totalCorrect = 0
+  for s in game.drillStats:
+    totalAttempts += s.totalAttempts
+    totalCorrect += s.correctCount
+  let accPct = if totalAttempts > 0: totalCorrect * 100 div totalAttempts else: 0
+  items.add vtext("ACCURACY", 10, colOverlay)
+  let accCol = if accPct >= 80: colGreen elif accPct >= 50: colYellow else: colRed
+  items.add vtext($accPct & "%", 18, accCol)
+
+  # Combo chain
+  if game.comboActive:
+    items.add vspacer(h = 10)
+    items.add vtext("COMBO", 10, colOverlay)
+    items.add vtext("x" & $game.comboCount, 22, colPeach)
+
+  result = vboxGap(2, items[0])
+  for i in 1..<items.len:
+    result.children.add items[i]
+  result = result.withPadding(8).withMinSize(160, 200)
+
+proc drawMargins(game: Game) =
+  ## Render left and right margin VNode panels during drill/workflow screens
+  case game.screen
+  of scrDrillPlaying, scrDrillCorrect, scrDrillWrong, scrDrillShowAnswer, scrDrillFeedback:
+    # Left margin
+    let leftTree = viewLeftMargin(game)
+    measure(leftTree, 170, float32(GridH))
+    place(leftTree, 0, float32(GridY + 20), 170, float32(GridH))
+    render(leftTree)
+    # Right margin
+    let rightTree = viewRightMargin(game)
+    measure(rightTree, 170, float32(GridH))
+    place(rightTree, float32(ScreenW - 170), float32(GridY + 20), 170, float32(GridH))
+    render(rightTree)
+  else:
+    discard
+
+# ── Event Collection ─────────────────────────────────────────────────────────
+
+proc collectEvents(): seq[Event] =
+  ## Bridge raylib input → Event ADT (for future pure-reducer architecture)
+  result = @[]
+  result.add Event(kind: evTick, dt: getFrameTime())
+
+  if isKeyPressed(KeyboardKey.Escape):
+    result.add Event(kind: evEscape)
+  if isKeyPressed(KeyboardKey.Tab):
+    result.add Event(kind: evTabToggle)
+
+  # Menu selection keys
+  let menuKeys = [KeyboardKey.One, KeyboardKey.Two, KeyboardKey.Three,
+                  KeyboardKey.Four, KeyboardKey.Five]
+  for i in 0..4:
+    if isKeyPressed(menuKeys[i]):
+      result.add Event(kind: evMenuSelect, menuIdx: i)
+
+  # Mouse clicks
+  if isMouseButtonPressed(MouseButton.Left):
+    let pos = getMousePosition()
+    result.add Event(kind: evMouseClick, mx: pos.x, my: pos.y)
+
+  # Character input
+  var ch = getCharPressed()
+  while ch != 0:
+    result.add Event(kind: evCharInput, ch: chr(ch))
+    ch = getCharPressed()
+
+  # Key presses (for drill input, etc.)
+  var key = getKeyPressed()
+  while key != KeyboardKey.Null:
+    result.add Event(kind: evKeyPress, key: key)
+    key = getKeyPressed()
+
 # ── Main ──────────────────────────────────────────────────────────────────────
 
 # Module-level game state (required for Emscripten callback)
@@ -3069,11 +4364,16 @@ proc updateDrawFrame() {.cdecl.} =
   # Process special key bar touches before mode updates
   updateSpecialKeyBar()
 
+  # Collect events for future use (currently stored but not consumed by reducers)
+  # let events = collectEvents()
+  # Future: for ev in events: game = gameReducer(game, ev)
+
   # ── Update ──
   case game.screen
   of scrMainMenu: game.updateMainMenu()
   of scrHelp: game.updateHelp()
   of scrSkillTree: game.updateSkillTree()
+  of scrPracticeSelect: game.updatePracticeSelect()
   of scrDrillPlaying: game.updateDrillPlaying()
   of scrDrillCorrect: game.updateDrillCorrect()
   of scrDrillWrong: game.updateDrillWrong()
@@ -3094,6 +4394,7 @@ proc updateDrawFrame() {.cdecl.} =
   of scrMainMenu: game.drawMainMenu()
   of scrHelp: game.drawHelp()
   of scrSkillTree: game.drawSkillTree()
+  of scrPracticeSelect: game.drawPracticeSelect()
   of scrDrillPlaying, scrDrillCorrect, scrDrillWrong,
      scrDrillShowAnswer, scrDrillFeedback: game.drawDrillScreen()
   of scrDrillComplete: game.drawDrillComplete()
@@ -3138,7 +4439,13 @@ proc main() =
     feedbackTyped: "",
     feedbackCorrect: "",
     feedbackMnemonic: "",
-    sessionStart: epochTime()
+    sessionStart: epochTime(),
+    practiceSelected: @[],
+    practiceTierFilter: -1,
+    practiceScrollY: 0,
+    practiceMode: false,
+    rng: initRand(42),
+    cachedDrillIdx: -1
   )
 
   game.drillStats = initStats(game.drills.len)
@@ -3148,7 +4455,7 @@ proc main() =
   game.buildDrillQueue(game.sessionTime)
 
   setConfigFlags(flags(ConfigFlags.Msaa4xHint))
-  initWindow(ScreenW, ScreenH, "LazyVim Trainer v2")
+  initWindow(ScreenW, ScreenH, "LazyVim Trainer v3")
   setExitKey(KeyboardKey.Null)
 
   when defined(emscripten):
