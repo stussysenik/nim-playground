@@ -1,0 +1,85 @@
+Repository: nim-playground
+Generated: 2026-03-03
+
+Source: build/index.html
+
+<!doctype html>
+<html lang="EN-us">
+  <head>
+    <meta charset="utf-8">
+    <meta http-equiv="Content-Type" content="text/html; charset=utf-8">
+    <title>LazyVim Trainer v2</title>
+    <meta name="title" content="LazyVim Trainer v2">
+    <meta name="description" content="Adaptive LazyVim shortcut training game">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+    <!-- Open Graph metatags for sharing -->
+    <meta property="og:type" content="website" />
+    <meta property="og:title" content="LazyVim Trainer v2">
+    <meta property="og:description" content="Adaptive LazyVim shortcut training game">
+    <!-- Favicon -->
+    <link rel="shortcut icon" href="https://www.raylib.com/favicon.ico">
+    <style>
+        html, body {
+            margin: 0;
+            padding: 0;
+            overflow: hidden;
+            background: #000;
+            touch-action: none;
+            user-select: none;
+            -webkit-user-select: none;
+            width: 100%;
+            height: 100vh;    /* fallback for older browsers */
+            height: 100dvh;   /* dynamic viewport height for iOS Safari */
+        }
+        #canvas-container {
+            position: fixed;
+            inset: 0;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+            box-sizing: border-box;
+        }
+        canvas.emscripten {
+            border: 0px none;
+            background-color: black;
+            transform-origin: center center;
+        }
+        #text-capture {
+            position: fixed;
+            bottom: 0;
+            left: 0;
+            width: 100%;
+            height: 1px;
+            opacity: 0.01;
+            font-size: 16px;
+            border: none;
+            outline: none;
+            background: transparent;
+            color: transparent;
+            resize: none;
+            z-index: 10;
+            padding: 0;
+        }
+        #output { display: none; }
+    </style>
+    <script type='text/javascript' src="https://cdn.jsdelivr.net/gh/eligrey/FileSaver.js/dist/FileSaver.min.js"> </script>
+    <script type='text/javascript'>
+        function saveFileFromMEMFSToDisk(memoryFSname, localFSname)
+        {
+            var data = FS.readFile(memoryFSname);
+            var blob = new Blob([data.buffer], { type: "application/octet-binary" });
+            saveAs(blob, localFSname);
+        }
+    </script>
+    </head>
+    <body>
+        <div id="canvas-container">
+            <canvas class=emscripten id=canvas oncontextmenu=event.preventDefault() tabindex=-1></canvas>
+        </div>
+        <textarea id="text-capture" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"></textarea>
+        <p id="output" />
+        <script>
+            // ── Touch detection ──
+            window.isTouchDevice = ('ontouchstart' in window) || (navigator.maxTouchPoints > 0);
+            // ── Canvas scaling ──
