@@ -2,6 +2,9 @@
 
 # Nim Playground
 
+![Demo](demo.gif)
+
+
 LazyVim Trainer v2 — adaptive Vim shortcut training game. Nim + naylib → WebAssembly.
 
 ![JavaScript](https://img.shields.io/badge/JavaScript-F7DF1E?style=flat-square&logo=javascript&logoColor=white)
